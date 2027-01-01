@@ -6,10 +6,53 @@
   <groupId>dev.thoon</groupId>
   <artifactId>thoon-sdk</artifactId>
   <version>0.1.0</version>
-  <description>Minimal zero-dependency Thoon update and Crash Guard SDK for Java 17+.</description>
+  <name>Thoon SDK for Java</name>
+  <description>Minimal zero-dependency Thoon update, verified download, changelog, and Crash Guard SDK for Java 17+.</description>
+  <url>https://github.com/thoon-dev/thoon-java</url>
+
+  <licenses>
+    <license>
+      <name>MIT License</name>
+      <url>https://opensource.org/licenses/MIT</url>
+    </license>
+  </licenses>
+
+  <developers>
+    <developer>
+      <name>Thoon</name>
+      <organization>Thoon</organization>
+      <organizationUrl>https://thoon.dev</organizationUrl>
+    </developer>
+  </developers>
+
+  <scm>
+    <connection>scm:git:git://github.com/thoon-dev/thoon-java.git</connection>
+    <developerConnection>scm:git:ssh://github.com/thoon-dev/thoon-java.git</developerConnection>
+    <url>https://github.com/thoon-dev/thoon-java</url>
+  </scm>
+
   <properties>
-    <maven.compiler.source>17</maven.compiler.source>
-    <maven.compiler.target>17</maven.compiler.target>
+    <maven.compiler.release>17</maven.compiler.release>
     <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <junit.version>5.11.3</junit.version>
   </properties>
+
+  <dependencies>
+    <dependency>
+      <groupId>org.junit.jupiter</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <version>${junit.version}</version>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-surefire-plugin</artifactId>
+        <version>3.5.2</version>
+      </plugin>
+    </plugins>
+  </build>
 </project>

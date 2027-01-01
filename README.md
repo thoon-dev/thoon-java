@@ -1,14 +1,6 @@
 # Thoon SDK for Java and Kotlin
 
-Update checks and Crash Guard reports for JVM apps that are published with [Thoon](https://thoon-docs.thoon.workers.dev), and feed addresses for update4j. Needs Java 17 or later and no other library.
-
-> [!WARNING]
-> Experimental, before v1. The API can still change. The artifact is not on Maven Central yet, so install it from a clone of this repository.
-
-```bash
-git clone https://github.com/thoon-dev/thoon-java
-mvn --file thoon-java/pom.xml install
-```
+Update checks, verified downloads, changelogs, and Crash Guard reports for JVM apps published with [Thoon](https://thoon-docs.thoon.workers.dev), plus feed URLs for update4j. Requires Java 17 or later with zero runtime dependencies.
 
 ```xml
 <dependency>
@@ -20,31 +12,31 @@ mvn --file thoon-java/pom.xml install
 
 ```java
 import dev.thoon.ThoonClient;
+import java.nio.file.Path;
 
-var client = new ThoonClient(new ThoonClient.Options(
-    "acme", "desktop", "stable", "1.2.0",
-    null, null, // platform and architecture: detected
-    null, null, // device ID and license key
-    "https://thoon-api.thoon.workers.dev",
-    null));
+var client = new ThoonClient(ThoonClient.Options.builder("acme", "desktop", "1.2.0")
+    .channel("stable")
+    .build());
 
 var update = client.checkUpdate();
-if (update.isAvailable()) {
-    System.out.println(update.body()); // The release as JSON
+if (update instanceof ThoonClient.UpdateResult.Available available && available.asset() != null) {
+    // Streams to a temp file, verifies SHA-256, and atomically moves into place.
+    client.downloadVerifiedToFile(available.asset(), Path.of("update.zip"));
+} else if (update instanceof ThoonClient.UpdateResult.ManualUpdateRequired manual) {
+    System.out.println("Upgrade to " + manual.minimumVersion() + ": " + manual.notes());
 }
-client.reportBootOk();
 
-String feed = client.update4jUrl(); // For update4j
+var changelog = client.getChangelog(ThoonClient.ChangelogOptions.builder().limit(10).build());
+client.reportStart();
+String feed = client.update4jUrl();
 ```
 
-The client does not download files. Compare the SHA-256 in the JSON before you install one.
+On Java 17, `java.net.http.HttpClient` is not `AutoCloseable`; share one instance configured with `HttpClient.Redirect.NEVER` if you construct many `ThoonClient` instances.
 
-The base URL defaults to `https://api.thoon.dev`, which is not live yet. Until it is, set it to `https://thoon-api.thoon.workers.dev`.
-
-## Build
+## Test
 
 ```bash
-mvn compile
+mvn --batch-mode test
 ```
 
 ## Other languages
