@@ -11,8 +11,11 @@ import java.util.Map;
  * Zero external dependencies.
  */
 final class Json {
+    static final int MAX_DEPTH = 64;
+
     private final String src;
     private int pos;
+    private int depth;
 
     private Json(String src) {
         this.src = src;
@@ -139,48 +142,62 @@ final class Json {
     }
 
     private Map<String, Object> readObject() {
-        expect('{');
-        Map<String, Object> map = new LinkedHashMap<>();
-        skipWhitespace();
-        if (peek('}')) {
-            pos++;
-            return map;
+        if (++depth > MAX_DEPTH) {
+            throw error("maximum JSON nesting depth (" + MAX_DEPTH + ") exceeded");
         }
-        while (true) {
-            skipWhitespace();
-            if (!peek('"')) {
-                throw error("expected object key string");
-            }
-            String key = readString();
-            skipWhitespace();
-            expect(':');
-            Object value = readValue();
-            map.put(key, value);
+        try {
+            expect('{');
+            Map<String, Object> map = new LinkedHashMap<>();
             skipWhitespace();
             if (peek('}')) {
                 pos++;
                 return map;
             }
-            expect(',');
+            while (true) {
+                skipWhitespace();
+                if (!peek('"')) {
+                    throw error("expected object key string");
+                }
+                String key = readString();
+                skipWhitespace();
+                expect(':');
+                Object value = readValue();
+                map.put(key, value);
+                skipWhitespace();
+                if (peek('}')) {
+                    pos++;
+                    return map;
+                }
+                expect(',');
+            }
+        } finally {
+            depth--;
         }
     }
 
     private List<Object> readArray() {
-        expect('[');
-        List<Object> list = new ArrayList<>();
-        skipWhitespace();
-        if (peek(']')) {
-            pos++;
-            return list;
+        if (++depth > MAX_DEPTH) {
+            throw error("maximum JSON nesting depth (" + MAX_DEPTH + ") exceeded");
         }
-        while (true) {
-            list.add(readValue());
+        try {
+            expect('[');
+            List<Object> list = new ArrayList<>();
             skipWhitespace();
             if (peek(']')) {
                 pos++;
                 return list;
             }
-            expect(',');
+            while (true) {
+                list.add(readValue());
+                skipWhitespace();
+                if (peek(']')) {
+                    pos++;
+                    return list;
+                }
+                expect(',');
+            }
+        } finally {
+            depth--;
         }
     }
 
@@ -262,6 +279,9 @@ final class Json {
         }
         if (src.charAt(pos) == '0') {
             pos++;
+            if (pos < src.length() && isDigit(src.charAt(pos))) {
+                throw error("leading zero in number");
+            }
         } else if (isDigit(src.charAt(pos))) {
             while (pos < src.length() && isDigit(src.charAt(pos))) {
                 pos++;
@@ -302,7 +322,11 @@ final class Json {
             // Fall through to double parsing for large integers.
         }
         try {
-            return Double.parseDouble(raw);
+            double d = Double.parseDouble(raw);
+            if (!Double.isFinite(d)) {
+                throw error("non-finite number literal '" + raw + "'");
+            }
+            return d;
         } catch (NumberFormatException ex) {
             throw error("invalid number literal '" + raw + "'");
         }

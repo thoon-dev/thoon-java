@@ -17,14 +17,19 @@ import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.regex.Pattern;
 
 /**
  * Minimal zero-dependency Java 17 client for Thoon using {@link HttpClient}.
@@ -40,8 +45,17 @@ public final class ThoonClient {
 
     private static final int MAX_REDIRECTS = 5;
     private static final int MAX_JSON_BYTES = 1024 * 1024;
+    private static final int MAX_ERROR_BODY_BYTES = 4096;
+    private static final int MAX_CACHE_ENTRIES = 64;
     private static final Duration METADATA_TIMEOUT = Duration.ofSeconds(10);
     private static final Duration TELEMETRY_TIMEOUT = Duration.ofSeconds(5);
+    private static final Duration DEFAULT_DOWNLOAD_TIMEOUT = Duration.ofMinutes(5);
+
+    private static final Pattern PII_BEARER = Pattern.compile("Bearer\\s+[A-Za-z0-9._~+/=-]+", Pattern.CASE_INSENSITIVE);
+    private static final Pattern PII_MAC_HOME = Pattern.compile("/Users/[^/\\s:]+/");
+    private static final Pattern PII_LINUX_HOME = Pattern.compile("/home/[^/\\s:]+/");
+    private static final Pattern PII_WIN_HOME = Pattern.compile("[A-Za-z]:\\\\Users\\\\[^\\\\\\s:]+\\\\");
+    private static final Pattern PII_EMAIL = Pattern.compile("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}");
 
     public record Options(
             String org,
@@ -53,8 +67,24 @@ public final class ThoonClient {
             String deviceId,
             String licenseKey,
             String baseUrl,
-            String feedBaseUrl
+            String feedBaseUrl,
+            Duration downloadTimeout
     ) {
+        public Options(
+                String org,
+                String project,
+                String channel,
+                String currentVersion,
+                String platform,
+                String arch,
+                String deviceId,
+                String licenseKey,
+                String baseUrl,
+                String feedBaseUrl
+        ) {
+            this(org, project, channel, currentVersion, platform, arch, deviceId, licenseKey, baseUrl, feedBaseUrl, DEFAULT_DOWNLOAD_TIMEOUT);
+        }
+
         public static Builder builder(String org, String project, String currentVersion) {
             return new Builder(org, project, currentVersion);
         }
@@ -70,6 +100,7 @@ public final class ThoonClient {
             private String licenseKey;
             private String baseUrl = DEFAULT_BASE_URL;
             private String feedBaseUrl;
+            private Duration downloadTimeout = DEFAULT_DOWNLOAD_TIMEOUT;
 
             private Builder(String org, String project, String currentVersion) {
                 this.org = org;
@@ -112,10 +143,15 @@ public final class ThoonClient {
                 return this;
             }
 
+            public Builder downloadTimeout(Duration downloadTimeout) {
+                this.downloadTimeout = downloadTimeout;
+                return this;
+            }
+
             public Options build() {
                 return new Options(
                         org, project, channel, currentVersion,
-                        platform, arch, deviceId, licenseKey, baseUrl, feedBaseUrl
+                        platform, arch, deviceId, licenseKey, baseUrl, feedBaseUrl, downloadTimeout
                 );
             }
         }
@@ -265,9 +301,13 @@ public final class ThoonClient {
         }
     }
 
-    public record CrashReport(String errorType, String message, String signature) {
+    public record CrashReport(String errorType, String message, String signature, String stack) {
         public CrashReport(String errorType, String message) {
-            this(errorType, message, null);
+            this(errorType, message, null, null);
+        }
+
+        public CrashReport(String errorType, String message, String signature) {
+            this(errorType, message, signature, null);
         }
     }
 
@@ -282,6 +322,15 @@ public final class ThoonClient {
 
     private record CachedRelease(String etag, Release release) {}
 
+    private static <V> Map<String, V> boundedLruMap() {
+        return Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<String, V> eldest) {
+                return size() > MAX_CACHE_ENTRIES;
+            }
+        });
+    }
+
     private final Options options;
     private final HttpClient http;
     private final String org;
@@ -292,8 +341,9 @@ public final class ThoonClient {
     private final String channel;
     private final String platform;
     private final String arch;
-    private final Map<String, CachedRelease> updateCache = new ConcurrentHashMap<>();
-    private final Map<String, String> changelogEtags = new ConcurrentHashMap<>();
+    private final Duration downloadTimeout;
+    private final Map<String, CachedRelease> updateCache = boundedLruMap();
+    private final Map<String, String> changelogEtags = boundedLruMap();
     private final AtomicBoolean telemetryDisabled = new AtomicBoolean(false);
 
     public ThoonClient(Options options) {
@@ -348,6 +398,8 @@ public final class ThoonClient {
         this.channel = isBlank(options.channel()) ? "stable" : options.channel().trim();
         this.platform = isBlank(options.platform()) ? detectPlatform() : normalizePlatform(options.platform());
         this.arch = isBlank(options.arch()) ? detectArch() : normalizeArch(options.arch());
+        Duration dt = options.downloadTimeout();
+        this.downloadTimeout = (dt != null && !dt.isNegative() && !dt.isZero()) ? dt : DEFAULT_DOWNLOAD_TIMEOUT;
     }
 
     public FeedUrls urls() {
@@ -389,7 +441,8 @@ public final class ThoonClient {
                 + "&currentVersion=" + encodeQuery(currentVersion);
 
         CachedRelease cached = updateCache.get(url);
-        String etagToSend = ifNoneMatch != null ? ifNoneMatch : (cached != null ? cached.etag() : null);
+        String explicitEtag = isBlank(ifNoneMatch) ? null : ifNoneMatch.trim();
+        String etagToSend = explicitEtag != null ? explicitEtag : (cached != null ? cached.etag() : null);
 
         HttpResponse<InputStream> res = sendFollowingRedirects(
                 URI.create(url),
@@ -402,14 +455,19 @@ public final class ThoonClient {
         );
         try (InputStream bodyStream = res.body()) {
             SkewInfo skew = readSkew(res);
-            String responseEtag = res.headers().firstValue("ETag").orElse(null);
+            String rawEtag = res.headers().firstValue("ETag").orElse(null);
+            String responseEtag = isBlank(rawEtag) ? null : rawEtag.trim();
             int status = res.statusCode();
 
             if (status == 204) {
                 return new UpdateResult.Current(skew, responseEtag);
             }
             if (status == 304) {
-                Release cachedRelease = cached != null ? cached.release() : null;
+                boolean matchesCache = cached != null
+                        && etagToSend != null
+                        && etagToSend.equals(cached.etag())
+                        && (responseEtag == null || responseEtag.equals(etagToSend));
+                Release cachedRelease = matchesCache ? cached.release() : null;
                 Asset cachedAsset = cachedRelease != null
                         ? selectAsset(cachedRelease.assets(), platform, arch)
                         : null;
@@ -421,17 +479,19 @@ public final class ThoonClient {
                 );
             }
 
-            String body = readBoundedUtf8(bodyStream, MAX_JSON_BYTES);
             if (status == 426) {
+                String body = readBoundedUtf8(bodyStream, MAX_JSON_BYTES);
                 return parseManualUpdate(body, skew, responseEtag);
             }
             if (status < 200 || status >= 300) {
-                throw new ThoonException("Update check returned status " + status + ": " + body, status);
+                String snippet = readErrorSnippet(bodyStream, MAX_ERROR_BODY_BYTES);
+                throw httpStatusException("Update check", status, snippet, res);
             }
 
+            String body = readBoundedUtf8(bodyStream, MAX_JSON_BYTES);
             Release release = parseRelease(body);
             Asset asset = selectAsset(release.assets(), platform, arch);
-            if (!isBlank(responseEtag)) {
+            if (responseEtag != null) {
                 updateCache.put(url, new CachedRelease(responseEtag, release));
             }
             return new UpdateResult.Available(release, asset, skew, responseEtag);
@@ -449,11 +509,12 @@ public final class ThoonClient {
                 false,
                 false,
                 null,
-                null
+                downloadTimeout
         );
         try (InputStream in = res.body()) {
             if (res.statusCode() < 200 || res.statusCode() >= 300) {
-                throw new ThoonException("Download returned status " + res.statusCode(), res.statusCode());
+                String snippet = readErrorSnippet(in, MAX_ERROR_BODY_BYTES);
+                throw httpStatusException("Download", res.statusCode(), snippet, res);
             }
             MessageDigest digest = sha256Digest();
             ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -490,11 +551,12 @@ public final class ThoonClient {
                     false,
                     false,
                     null,
-                    null
+                    downloadTimeout
             );
             try (InputStream in = res.body()) {
                 if (res.statusCode() < 200 || res.statusCode() >= 300) {
-                    throw new ThoonException("Download returned status " + res.statusCode(), res.statusCode());
+                    String snippet = readErrorSnippet(in, MAX_ERROR_BODY_BYTES);
+                    throw httpStatusException("Download", res.statusCode(), snippet, res);
                 }
                 MessageDigest digest = sha256Digest();
                 try (OutputStream out = Files.newOutputStream(tmp)) {
@@ -546,9 +608,8 @@ public final class ThoonClient {
         String url = urls(effective.channel()).changelogJson()
                 + (query.isEmpty() ? "" : "?" + String.join("&", query));
 
-        String etagToSend = effective.ifNoneMatch() != null
-                ? effective.ifNoneMatch()
-                : changelogEtags.get(url);
+        String explicitEtag = isBlank(effective.ifNoneMatch()) ? null : effective.ifNoneMatch().trim();
+        String etagToSend = explicitEtag != null ? explicitEtag : changelogEtags.get(url);
 
         HttpResponse<InputStream> res = sendFollowingRedirects(
                 URI.create(url),
@@ -560,7 +621,8 @@ public final class ThoonClient {
                 METADATA_TIMEOUT
         );
         try (InputStream bodyStream = res.body()) {
-            String responseEtag = res.headers().firstValue("ETag").orElse(null);
+            String rawEtag = res.headers().firstValue("ETag").orElse(null);
+            String responseEtag = isBlank(rawEtag) ? null : rawEtag.trim();
             int status = res.statusCode();
             if (status == 304) {
                 return new ChangelogPage(
@@ -571,12 +633,13 @@ public final class ThoonClient {
                         true
                 );
             }
-            String body = readBoundedUtf8(bodyStream, MAX_JSON_BYTES);
             if (status < 200 || status >= 300) {
-                throw new ThoonException("Changelog request returned status " + status + ": " + body, status);
+                String snippet = readErrorSnippet(bodyStream, MAX_ERROR_BODY_BYTES);
+                throw httpStatusException("Changelog request", status, snippet, res);
             }
+            String body = readBoundedUtf8(bodyStream, MAX_JSON_BYTES);
             ChangelogPage page = parseChangelog(body, responseEtag);
-            if (!isBlank(responseEtag)) {
+            if (responseEtag != null) {
                 changelogEtags.put(url, responseEtag);
             }
             return page;
@@ -612,27 +675,7 @@ public final class ThoonClient {
                 payload.put("rebootReason", startOptions.rebootReason());
             }
         }
-        HttpResponse<InputStream> res = postReport("boot-ok", Json.stringifyObject(payload));
-        try (InputStream bodyStream = res.body()) {
-            String body = readBoundedUtf8(bodyStream, 16 * 1024);
-            if (res.statusCode() < 200 || res.statusCode() >= 300) {
-                throw new ThoonException("Report returned status " + res.statusCode() + ": " + body, res.statusCode());
-            }
-            if (res.statusCode() == 202 && !body.isEmpty()) {
-                try {
-                    Map<String, Object> obj = Json.asObject(Json.parse(body));
-                    if (obj != null
-                            && Boolean.FALSE.equals(Json.bool(obj, "accepted"))
-                            && "zero_telemetry".equals(Json.str(obj, "reason"))) {
-                        telemetryDisabled.set(true);
-                    }
-                } catch (ThoonException ignored) {
-                    // Ignore malformed telemetry response bodies.
-                }
-            }
-        } catch (IOException ex) {
-            throw new ThoonException("Failed to read boot-ok response", ex);
-        }
+        postReportAndHandle("boot-ok", Json.stringifyObject(payload));
     }
 
     public void reportCrash(CrashReport report) {
@@ -645,25 +688,75 @@ public final class ThoonClient {
         payload.put("channel", channel);
         payload.put("platform", platform);
         payload.put("arch", arch);
-        payload.put("errorType", report.errorType());
-        payload.put("message", report.message());
+        payload.put("errorType", scrubPii(defaultString(report.errorType(), "Error"), 256));
+        payload.put("message", scrubPii(defaultString(report.message(), ""), 2048));
         if (!isBlank(report.signature())) {
-            payload.put("signature", report.signature());
+            payload.put("signature", scrubPii(report.signature(), 256));
         }
-        HttpResponse<InputStream> res = postReport(null, Json.stringifyObject(payload));
+        if (!isBlank(report.stack())) {
+            payload.put("stack", scrubPii(report.stack(), 16384));
+        }
+        postReportAndHandle(null, Json.stringifyObject(payload));
+    }
+
+    private void postReportAndHandle(String suffix, String jsonBody) {
+        HttpResponse<InputStream> res = postReport(suffix, jsonBody);
         try (InputStream bodyStream = res.body()) {
             int status = res.statusCode();
             if (status == 204) {
                 telemetryDisabled.set(true);
                 return;
             }
-            String body = readBoundedUtf8(bodyStream, 16 * 1024);
             if (status < 200 || status >= 300) {
-                throw new ThoonException("Report returned status " + status + ": " + body, status);
+                String snippet = readErrorSnippet(bodyStream, MAX_ERROR_BODY_BYTES);
+                throw httpStatusException("Report", status, snippet, res);
+            }
+            if (status == 202) {
+                String body = readBoundedUtf8(bodyStream, 16 * 1024);
+                if (!body.isEmpty()) {
+                    try {
+                        Map<String, Object> obj = Json.asObject(Json.parse(body));
+                        if (obj != null
+                                && Boolean.FALSE.equals(Json.bool(obj, "accepted"))
+                                && "zero_telemetry".equals(Json.str(obj, "reason"))) {
+                            telemetryDisabled.set(true);
+                        }
+                    } catch (ThoonException ignored) {
+                        // Ignore malformed telemetry response bodies.
+                    }
+                }
             }
         } catch (IOException ex) {
-            throw new ThoonException("Failed to read crash report response", ex);
+            throw new ThoonException("Failed to read report response", ex);
         }
+    }
+
+    static String scrubPii(String text, int maxBytes) {
+        if (text == null || text.isEmpty()) {
+            return "";
+        }
+        String cleaned = PII_BEARER.matcher(text).replaceAll("Bearer [REDACTED]");
+        cleaned = PII_MAC_HOME.matcher(cleaned).replaceAll("/Users/[REDACTED]/");
+        cleaned = PII_LINUX_HOME.matcher(cleaned).replaceAll("/home/[REDACTED]/");
+        cleaned = PII_WIN_HOME.matcher(cleaned).replaceAll("C:\\\\Users\\\\[REDACTED]\\\\");
+        cleaned = PII_EMAIL.matcher(cleaned).replaceAll("[REDACTED_EMAIL]");
+
+        byte[] utf8 = cleaned.getBytes(StandardCharsets.UTF_8);
+        if (utf8.length <= maxBytes) {
+            return cleaned;
+        }
+        int len = maxBytes;
+        while (len > 0 && (utf8[len - 1] & 0xC0) == 0x80) {
+            len--;
+        }
+        if (len > 0 && (utf8[len - 1] & 0x80) != 0) {
+            int lead = utf8[len - 1] & 0xFF;
+            int seqLen = (lead & 0xE0) == 0xC0 ? 2 : (lead & 0xF0) == 0xE0 ? 3 : 4;
+            if (len - 1 + seqLen > maxBytes) {
+                len--;
+            }
+        }
+        return new String(utf8, 0, len, StandardCharsets.UTF_8);
     }
 
     public static Asset selectAsset(List<Asset> assets, String platform, String arch) {
@@ -702,12 +795,12 @@ public final class ThoonClient {
     }
 
     public static String normalizePlatform(String value) {
-        if (value == null) {
+        if (value == null || value.isBlank()) {
             return "any";
         }
         return switch (value.trim().toLowerCase(Locale.ROOT)) {
             case "macos", "osx", "mac", "darwin" -> "darwin";
-            case "win32", "win", "windows" -> "windows";
+            case "win32", "win64", "win", "windows" -> "windows";
             case "linux" -> "linux";
             case "ios" -> "ios";
             case "android" -> "android";
@@ -716,7 +809,7 @@ public final class ThoonClient {
     }
 
     public static String normalizeArch(String value) {
-        if (value == null) {
+        if (value == null || value.isBlank()) {
             return "universal";
         }
         return switch (value.trim().toLowerCase(Locale.ROOT)) {
@@ -734,7 +827,7 @@ public final class ThoonClient {
             return false;
         }
         try {
-            URI uri = URI.create(rawUrl);
+            URI uri = URI.create(rawUrl.trim());
             if (uri.getRawUserInfo() != null) {
                 return false;
             }
@@ -842,7 +935,12 @@ public final class ThoonClient {
                 throw new ThoonException("Exceeded maximum redirect limit (" + MAX_REDIRECTS + ")");
             }
 
-            URI nextUri = currentUri.resolve(location);
+            URI nextUri;
+            try {
+                nextUri = currentUri.resolve(location.trim());
+            } catch (IllegalArgumentException ex) {
+                throw new ThoonException("Malformed redirect Location: " + location, ex);
+            }
             String nextScheme = nextUri.getScheme();
             if (nextScheme == null || (!"http".equalsIgnoreCase(nextScheme) && !"https".equalsIgnoreCase(nextScheme))) {
                 throw new ThoonException("Refused redirect to unsupported scheme: " + nextScheme);
@@ -850,16 +948,57 @@ public final class ThoonClient {
             if ("https".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(nextScheme)) {
                 throw new ThoonException("Refused insecure HTTPS to HTTP redirect");
             }
-            if (!isSameOrigin(currentUri, nextUri)) {
+            if (!isTrustedUrl(nextUri.toString())) {
+                throw new ThoonException("Refused untrusted redirect URL: " + nextUri);
+            }
+            if (!isSameOrigin(initialUri, nextUri)) {
                 sameOrigin = false;
             }
-            if (status == 303 || ((status == 301 || status == 302) && "POST".equals(method))) {
+            if ((status == 303 && !"GET".equals(method) && !"HEAD".equals(method))
+                    || ((status == 301 || status == 302) && "POST".equals(method))) {
                 method = "GET";
                 body = null;
             }
             currentUri = nextUri;
         }
         throw new ThoonException("Exceeded maximum redirect limit (" + MAX_REDIRECTS + ")");
+    }
+
+    private static ThoonException httpStatusException(
+            String op,
+            int status,
+            String snippet,
+            HttpResponse<?> res
+    ) {
+        Long retryAfter = (status == 429 || status == 503) ? parseRetryAfter(res) : null;
+        String msg = snippet == null || snippet.isEmpty()
+                ? op + " returned status " + status
+                : op + " returned status " + status + ": " + snippet;
+        return new ThoonException(msg, status, retryAfter);
+    }
+
+    static Long parseRetryAfter(HttpResponse<?> res) {
+        String raw = res.headers().firstValue("Retry-After").orElse(null);
+        if (isBlank(raw)) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        String first = trimmed.contains(",") ? trimmed.substring(0, trimmed.indexOf(',')).trim() : trimmed;
+        try {
+            double secs = Double.parseDouble(first);
+            if (Double.isFinite(secs)) {
+                return Math.max(0L, (long) Math.ceil(secs));
+            }
+        } catch (NumberFormatException ignored) {
+            // Try HTTP-date below.
+        }
+        try {
+            ZonedDateTime dt = ZonedDateTime.parse(trimmed, DateTimeFormatter.RFC_1123_DATE_TIME);
+            long diff = Duration.between(Instant.now(), dt.toInstant()).getSeconds();
+            return Math.max(0L, diff);
+        } catch (DateTimeParseException ignored) {
+            return null;
+        }
     }
 
     private Release parseRelease(String body) {
@@ -967,10 +1106,25 @@ public final class ThoonClient {
         );
     }
 
+    private static String firstTokenHeader(HttpResponse<?> res, String name) {
+        for (String raw : res.headers().allValues(name)) {
+            if (isBlank(raw)) {
+                continue;
+            }
+            for (String part : raw.split(",")) {
+                String trimmed = part.trim();
+                if (!trimmed.isEmpty()) {
+                    return trimmed;
+                }
+            }
+        }
+        return null;
+    }
+
     private static SkewInfo readSkew(HttpResponse<?> res) {
-        String min = res.headers().firstValue("X-Thoon-Min-Version").orElse(null);
-        String status = res.headers().firstValue("X-Thoon-Skew-Status").orElse(null);
-        String offeredRaw = res.headers().firstValue("X-Thoon-Offered").orElse(null);
+        String min = firstTokenHeader(res, "X-Thoon-Min-Version");
+        String status = firstTokenHeader(res, "X-Thoon-Skew-Status");
+        String offeredRaw = firstTokenHeader(res, "X-Thoon-Offered");
         Boolean offered = "1".equals(offeredRaw) ? Boolean.TRUE : ("0".equals(offeredRaw) ? Boolean.FALSE : null);
         if (min == null && status == null && offered == null) {
             return null;
@@ -1053,6 +1207,28 @@ public final class ThoonClient {
         return out.toString(StandardCharsets.UTF_8);
     }
 
+    private static String readErrorSnippet(InputStream in, int maxBytes) {
+        if (in == null) {
+            return "";
+        }
+        try {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[Math.min(maxBytes, 4096)];
+            int remaining = maxBytes;
+            while (remaining > 0) {
+                int read = in.read(buf, 0, Math.min(buf.length, remaining));
+                if (read == -1) {
+                    break;
+                }
+                out.write(buf, 0, read);
+                remaining -= read;
+            }
+            return out.toString(StandardCharsets.UTF_8);
+        } catch (IOException ignored) {
+            return "";
+        }
+    }
+
     private static void closeQuietly(InputStream in) {
         if (in == null) {
             return;
@@ -1118,7 +1294,7 @@ public final class ThoonClient {
     }
 
     private static String encodeQuery(String value) {
-        return URLEncoder.encode(value, StandardCharsets.UTF_8);
+        return URLEncoder.encode(value, StandardCharsets.UTF_8).replace("+", "%20");
     }
 
     private static String trimTrailingSlashes(String value) {
