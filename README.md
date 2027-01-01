@@ -1,6 +1,6 @@
 # Thoon SDK for Java and Kotlin
 
-Update checks, verified downloads, changelogs, and Crash Guard reports for JVM apps published with [Thoon](https://docs.thoon.dev), plus feed URLs for update4j. Requires Java 17 or later with zero runtime dependencies.
+Update checks, verified downloads, changelogs, and Crash Guard reports for Java and Kotlin desktop apps, CLIs, and embedded software distributed with [Thoon](https://thoon.dev), plus feed URLs for update4j. Zero external runtime dependencies. Requires Java 17+.
 
 > [!WARNING]
 > Experimental, before v1. The API can still change. There is no tagged version yet.
@@ -46,7 +46,7 @@ mvn --batch-mode test
 
 [TypeScript](https://github.com/thoon-dev/thoon-ts) · [Go](https://github.com/thoon-dev/thoon-go) · [Rust](https://github.com/thoon-dev/thoon-rs) · [Swift](https://github.com/thoon-dev/thoon-swift) · [Python](https://github.com/thoon-dev/thoon-python) · [.NET](https://github.com/thoon-dev/thoon-dotnet) · [Dart and Flutter](https://github.com/thoon-dev/thoon-dart) · [C++](https://github.com/thoon-dev/thoon-cpp)
 
-[Docs](https://docs.thoon.dev) · [CLI and GitHub Actions](https://github.com/thoon-dev/thoon) · [Examples](https://github.com/thoon-dev/examples)
+[Thoon](https://thoon.dev) · [Docs](https://docs.thoon.dev) · [CLI and GitHub Actions](https://github.com/thoon-dev/thoon) · [Examples](https://github.com/thoon-dev/examples)
 
 ## License
 

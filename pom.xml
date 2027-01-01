@@ -8,7 +8,7 @@
   <version>0.1.0</version>
   <name>Thoon SDK for Java</name>
   <description>Minimal zero-dependency Thoon update, verified download, changelog, and Crash Guard SDK for Java 17+.</description>
-  <url>https://github.com/thoon-dev/thoon-java</url>
+  <url>https://docs.thoon.dev</url>
 
   <licenses>
     <license>
