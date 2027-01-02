@@ -57,6 +57,15 @@ public final class ThoonClient {
     private static final Pattern PII_WIN_HOME = Pattern.compile("[A-Za-z]:\\\\Users\\\\[^\\\\\\s:]+\\\\");
     private static final Pattern PII_EMAIL = Pattern.compile("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}");
 
+    @FunctionalInterface
+    public interface ArtifactVerifier {
+        /**
+         * Verifies downloaded artifact bytes (e.g., publisher signature) after SHA-256 passes.
+         * Return {@code false} or throw to reject the artifact.
+         */
+        boolean verify(byte[] bytes, Asset asset);
+    }
+
     public record Options(
             String org,
             String project,
@@ -68,7 +77,8 @@ public final class ThoonClient {
             String licenseKey,
             String baseUrl,
             String feedBaseUrl,
-            Duration downloadTimeout
+            Duration downloadTimeout,
+            ArtifactVerifier artifactVerifier
     ) {
         public Options(
                 String org,
@@ -82,7 +92,23 @@ public final class ThoonClient {
                 String baseUrl,
                 String feedBaseUrl
         ) {
-            this(org, project, channel, currentVersion, platform, arch, deviceId, licenseKey, baseUrl, feedBaseUrl, DEFAULT_DOWNLOAD_TIMEOUT);
+            this(org, project, channel, currentVersion, platform, arch, deviceId, licenseKey, baseUrl, feedBaseUrl, DEFAULT_DOWNLOAD_TIMEOUT, null);
+        }
+
+        public Options(
+                String org,
+                String project,
+                String channel,
+                String currentVersion,
+                String platform,
+                String arch,
+                String deviceId,
+                String licenseKey,
+                String baseUrl,
+                String feedBaseUrl,
+                Duration downloadTimeout
+        ) {
+            this(org, project, channel, currentVersion, platform, arch, deviceId, licenseKey, baseUrl, feedBaseUrl, downloadTimeout, null);
         }
 
         public static Builder builder(String org, String project, String currentVersion) {
@@ -101,6 +127,7 @@ public final class ThoonClient {
             private String baseUrl = DEFAULT_BASE_URL;
             private String feedBaseUrl;
             private Duration downloadTimeout = DEFAULT_DOWNLOAD_TIMEOUT;
+            private ArtifactVerifier artifactVerifier;
 
             private Builder(String org, String project, String currentVersion) {
                 this.org = org;
@@ -148,14 +175,73 @@ public final class ThoonClient {
                 return this;
             }
 
+            public Builder artifactVerifier(ArtifactVerifier artifactVerifier) {
+                this.artifactVerifier = artifactVerifier;
+                return this;
+            }
+
             public Options build() {
                 return new Options(
                         org, project, channel, currentVersion,
-                        platform, arch, deviceId, licenseKey, baseUrl, feedBaseUrl, downloadTimeout
+                        platform, arch, deviceId, licenseKey, baseUrl, feedBaseUrl,
+                        downloadTimeout, artifactVerifier
                 );
             }
         }
     }
+
+    public record EnvOptions(
+            String baseUrl,
+            String channel,
+            String licenseKey,
+            String deviceId,
+            String campaign,
+            boolean noUpdateCheck,
+            boolean ci,
+            boolean noColor
+    ) {
+        public static EnvOptions read() {
+            return read(System.getenv());
+        }
+
+        public static EnvOptions read(Map<String, String> env) {
+            return new EnvOptions(
+                    nonEmptyEnv(env, "THOON_BASE_URL"),
+                    nonEmptyEnv(env, "THOON_CHANNEL"),
+                    nonEmptyEnv(env, "THOON_LICENSE_KEY"),
+                    nonEmptyEnv(env, "THOON_DEVICE_ID"),
+                    nonEmptyEnv(env, "THOON_CAMPAIGN"),
+                    isTruthyFlag(env.get("THOON_NO_UPDATE_CHECK")),
+                    isTruthyFlag(env.get("CI")),
+                    env.get("NO_COLOR") != null && !env.get("NO_COLOR").isEmpty()
+            );
+        }
+    }
+
+    public record DistributionStatus(
+            String ecosystem,
+            String packageId,
+            String version,
+            String status,
+            Long checkedAtMs
+    ) {}
+
+    public record RollbackDirective(
+            boolean recommended,
+            String fromVersion,
+            String toVersion,
+            String reason,
+            boolean critical
+    ) {}
+
+    public record LicenseVerifyResult(
+            boolean valid,
+            String accessMode,
+            Long maxPublishedAtMs,
+            String subject,
+            String errorCode,
+            String errorMessage
+    ) {}
 
     public record Asset(
             String id,
@@ -175,8 +261,21 @@ public final class ThoonClient {
             String notes,
             String publishedAt,
             Boolean critical,
-            List<Asset> assets
-    ) {}
+            List<Asset> assets,
+            List<DistributionStatus> distributions,
+            RollbackDirective rollback
+    ) {
+        public Release(
+                String version,
+                String releaseId,
+                String notes,
+                String publishedAt,
+                Boolean critical,
+                List<Asset> assets
+        ) {
+            this(version, releaseId, notes, publishedAt, critical, assets, List.of(), null);
+        }
+    }
 
     public record SkewInfo(String minVersion, String status, Boolean offered) {}
 
@@ -189,19 +288,76 @@ public final class ThoonClient {
 
         String etag();
 
-        record Available(Release release, Asset asset, SkewInfo skew, String etag) implements UpdateResult {}
+        RollbackDirective rollback();
 
-        record Current(SkewInfo skew, String etag) implements UpdateResult {}
+        record Available(
+                Release release,
+                Asset asset,
+                SkewInfo skew,
+                String etag,
+                List<DistributionStatus> distributions,
+                RollbackDirective rollback
+        ) implements UpdateResult {
+            public Available(Release release, Asset asset, SkewInfo skew, String etag) {
+                this(
+                        release,
+                        asset,
+                        skew,
+                        etag,
+                        release != null && release.distributions() != null ? release.distributions() : List.of(),
+                        release != null ? release.rollback() : null
+                );
+            }
+        }
 
-        record NotModified(Release release, Asset asset, SkewInfo skew, String etag) implements UpdateResult {}
+        record Current(
+                SkewInfo skew,
+                String etag,
+                RollbackDirective rollback
+        ) implements UpdateResult {
+            public Current(SkewInfo skew, String etag) {
+                this(skew, etag, null);
+            }
+        }
+
+        record NotModified(
+                Release release,
+                Asset asset,
+                SkewInfo skew,
+                String etag,
+                List<DistributionStatus> distributions,
+                RollbackDirective rollback
+        ) implements UpdateResult {
+            public NotModified(Release release, Asset asset, SkewInfo skew, String etag) {
+                this(
+                        release,
+                        asset,
+                        skew,
+                        etag,
+                        release != null && release.distributions() != null ? release.distributions() : List.of(),
+                        release != null ? release.rollback() : null
+                );
+            }
+        }
 
         record ManualUpdateRequired(
                 String minimumVersion,
                 String latestVersion,
                 String notes,
                 SkewInfo skew,
-                String etag
-        ) implements UpdateResult {}
+                String etag,
+                RollbackDirective rollback
+        ) implements UpdateResult {
+            public ManualUpdateRequired(
+                    String minimumVersion,
+                    String latestVersion,
+                    String notes,
+                    SkewInfo skew,
+                    String etag
+            ) {
+                this(minimumVersion, latestVersion, notes, skew, etag, null);
+            }
+        }
     }
 
     public record ChangelogEntry(
@@ -270,7 +426,21 @@ public final class ThoonClient {
         }
     }
 
-    public record ReportStartOptions(String campaign, String rollbackFromVersion, String rebootReason) {
+    public record ReportStartOptions(
+            String campaign,
+            String rollbackFromVersion,
+            String rebootReason,
+            String installSource,
+            String packagingFormat,
+            Boolean bypassedPm,
+            String libc,
+            Boolean emulatedArch,
+            Long updateDurationMs
+    ) {
+        public ReportStartOptions(String campaign, String rollbackFromVersion, String rebootReason) {
+            this(campaign, rollbackFromVersion, rebootReason, null, null, null, null, null, null);
+        }
+
         public static Builder builder() {
             return new Builder();
         }
@@ -279,6 +449,12 @@ public final class ThoonClient {
             private String campaign;
             private String rollbackFromVersion;
             private String rebootReason;
+            private String installSource;
+            private String packagingFormat;
+            private Boolean bypassedPm;
+            private String libc;
+            private Boolean emulatedArch;
+            private Long updateDurationMs;
 
             public Builder campaign(String campaign) {
                 this.campaign = campaign;
@@ -295,8 +471,48 @@ public final class ThoonClient {
                 return this;
             }
 
+            public Builder installSource(String installSource) {
+                this.installSource = installSource;
+                return this;
+            }
+
+            public Builder packagingFormat(String packagingFormat) {
+                this.packagingFormat = packagingFormat;
+                return this;
+            }
+
+            public Builder bypassedPm(Boolean bypassedPm) {
+                this.bypassedPm = bypassedPm;
+                return this;
+            }
+
+            public Builder libc(String libc) {
+                this.libc = libc;
+                return this;
+            }
+
+            public Builder emulatedArch(Boolean emulatedArch) {
+                this.emulatedArch = emulatedArch;
+                return this;
+            }
+
+            public Builder updateDurationMs(Long updateDurationMs) {
+                this.updateDurationMs = updateDurationMs;
+                return this;
+            }
+
             public ReportStartOptions build() {
-                return new ReportStartOptions(campaign, rollbackFromVersion, rebootReason);
+                return new ReportStartOptions(
+                        campaign,
+                        rollbackFromVersion,
+                        rebootReason,
+                        installSource,
+                        packagingFormat,
+                        bypassedPm,
+                        libc,
+                        emulatedArch,
+                        updateDurationMs
+                );
             }
         }
     }
@@ -342,6 +558,8 @@ public final class ThoonClient {
     private final String platform;
     private final String arch;
     private final Duration downloadTimeout;
+    private final ArtifactVerifier artifactVerifier;
+    private volatile String licenseKey;
     private final Map<String, CachedRelease> updateCache = boundedLruMap();
     private final Map<String, String> changelogEtags = boundedLruMap();
     private final AtomicBoolean telemetryDisabled = new AtomicBoolean(false);
@@ -400,6 +618,142 @@ public final class ThoonClient {
         this.arch = isBlank(options.arch()) ? detectArch() : normalizeArch(options.arch());
         Duration dt = options.downloadTimeout();
         this.downloadTimeout = (dt != null && !dt.isNegative() && !dt.isZero()) ? dt : DEFAULT_DOWNLOAD_TIMEOUT;
+        this.artifactVerifier = options.artifactVerifier();
+        this.licenseKey = isBlank(options.licenseKey()) ? null : options.licenseKey().trim();
+    }
+
+    /** Creates a client initialized from standard {@code THOON_*} environment variables. */
+    public static ThoonClient fromEnv(String org, String project, String currentVersion) {
+        return fromEnv(org, project, currentVersion, System.getenv());
+    }
+
+    public static ThoonClient fromEnv(String org, String project, String currentVersion, Map<String, String> env) {
+        EnvOptions e = EnvOptions.read(env);
+        Options.Builder b = Options.builder(org, project, currentVersion);
+        if (e.baseUrl() != null) {
+            b.baseUrl(e.baseUrl());
+        }
+        if (e.channel() != null) {
+            b.channel(e.channel());
+        }
+        if (e.licenseKey() != null) {
+            b.licenseKey(e.licenseKey());
+        }
+        if (e.deviceId() != null) {
+            b.deviceId(e.deviceId());
+        }
+        return new ThoonClient(b.build());
+    }
+
+    /** Returns {@code true} when {@code THOON_NO_UPDATE_CHECK} is truthy. */
+    public static boolean isUpdateCheckDisabled() {
+        return isUpdateCheckDisabled(System.getenv());
+    }
+
+    public static boolean isUpdateCheckDisabled(Map<String, String> env) {
+        return isTruthyFlag(env != null ? env.get("THOON_NO_UPDATE_CHECK") : null);
+    }
+
+    /** Replaces the active license key and clears cached ETag entries. */
+    public void setLicenseKey(String key) {
+        this.licenseKey = isBlank(key) ? null : key.trim();
+        this.updateCache.clear();
+        this.changelogEtags.clear();
+    }
+
+    /** Verifies the currently configured license key against {@code POST .../access/verify}. */
+    public LicenseVerifyResult verifyLicense() {
+        return verifyLicense(this.licenseKey);
+    }
+
+    /** Verifies the supplied license key against {@code POST .../access/verify}. */
+    public LicenseVerifyResult verifyLicense(String key) {
+        String effectiveKey = key != null ? key.trim() : this.licenseKey;
+        String url = projectFeedRoot() + "/access/verify";
+        Map<String, Object> bodyMap = new LinkedHashMap<>();
+        bodyMap.put("key", effectiveKey == null ? "" : effectiveKey);
+        HttpResponse<InputStream> res = sendFollowingRedirects(
+                URI.create(url),
+                "POST",
+                Json.stringifyObject(bodyMap),
+                false,
+                true,
+                null,
+                METADATA_TIMEOUT,
+                effectiveKey
+        );
+        try (InputStream bodyStream = res.body()) {
+            int status = res.statusCode();
+            if (status != 200 && status != 401 && status != 403 && (status < 200 || status >= 300)) {
+                String snippet = readErrorSnippet(bodyStream, MAX_ERROR_BODY_BYTES);
+                throw httpStatusException("License verification", status, snippet, res);
+            }
+            String body = readBoundedUtf8(bodyStream, MAX_JSON_BYTES);
+            Map<String, Object> obj = isBlank(body) ? null : Json.asObject(Json.parse(body));
+            if (obj == null) {
+                if (status < 200 || status >= 300) {
+                    return new LicenseVerifyResult(
+                            false,
+                            "denied",
+                            null,
+                            null,
+                            "HTTP_" + status,
+                            "License verification answered " + status
+                    );
+                }
+                throw new ThoonException("Invalid license verification JSON payload");
+            }
+            Map<String, Object> err = Json.asObject(obj.get("error"));
+            String errCode = err != null ? Json.str(err, "code") : null;
+            String errMsg = err != null ? Json.str(err, "message") : null;
+            boolean ok = status >= 200 && status < 300;
+            String accessMode = Json.str(obj, "accessMode");
+            if (accessMode == null) {
+                accessMode = ok ? "unknown" : "denied";
+            }
+            return new LicenseVerifyResult(
+                    Boolean.TRUE.equals(Json.bool(obj, "valid")),
+                    accessMode,
+                    Json.longVal(obj, "maxPublishedAtMs"),
+                    Json.str(obj, "subject"),
+                    errCode,
+                    errMsg
+            );
+        } catch (IOException ex) {
+            throw new ThoonException("Failed to read license verification response", ex);
+        }
+    }
+
+    /**
+     * Installs a default {@link Thread.UncaughtExceptionHandler} that reports uncaught
+     * exceptions via {@link #reportCrash(CrashReport)} and chains to the previous handler.
+     */
+    public Thread.UncaughtExceptionHandler installUncaughtExceptionHandler() {
+        Thread.UncaughtExceptionHandler previous = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.UncaughtExceptionHandler handler = (thread, throwable) -> {
+            try {
+                StringBuilder stack = new StringBuilder();
+                if (throwable != null) {
+                    for (StackTraceElement el : throwable.getStackTrace()) {
+                        stack.append("at ").append(el).append('\n');
+                    }
+                }
+                reportCrash(new CrashReport(
+                        throwable != null ? throwable.getClass().getName() : "Throwable",
+                        throwable != null && throwable.getMessage() != null ? throwable.getMessage() : "",
+                        null,
+                        stack.toString()
+                ));
+            } catch (Exception ignored) {
+                // Never throw from the uncaught exception handler.
+            } finally {
+                if (previous != null) {
+                    previous.uncaughtException(thread, throwable);
+                }
+            }
+        };
+        Thread.setDefaultUncaughtExceptionHandler(handler);
+        return previous;
     }
 
     public FeedUrls urls() {
@@ -455,12 +809,13 @@ public final class ThoonClient {
         );
         try (InputStream bodyStream = res.body()) {
             SkewInfo skew = readSkew(res);
+            RollbackDirective headerRollback = readRollbackHeader(res);
             String rawEtag = res.headers().firstValue("ETag").orElse(null);
             String responseEtag = isBlank(rawEtag) ? null : rawEtag.trim();
             int status = res.statusCode();
 
             if (status == 204) {
-                return new UpdateResult.Current(skew, responseEtag);
+                return new UpdateResult.Current(skew, responseEtag, headerRollback);
             }
             if (status == 304) {
                 boolean matchesCache = cached != null
@@ -471,17 +826,23 @@ public final class ThoonClient {
                 Asset cachedAsset = cachedRelease != null
                         ? selectAsset(cachedRelease.assets(), platform, arch)
                         : null;
+                List<DistributionStatus> dists = cachedRelease != null ? cachedRelease.distributions() : List.of();
+                RollbackDirective rollback = headerRollback != null
+                        ? headerRollback
+                        : (cachedRelease != null ? cachedRelease.rollback() : null);
                 return new UpdateResult.NotModified(
                         cachedRelease,
                         cachedAsset,
                         skew,
-                        responseEtag != null ? responseEtag : etagToSend
+                        responseEtag != null ? responseEtag : etagToSend,
+                        dists,
+                        rollback
                 );
             }
 
             if (status == 426) {
                 String body = readBoundedUtf8(bodyStream, MAX_JSON_BYTES);
-                return parseManualUpdate(body, skew, responseEtag);
+                return parseManualUpdate(body, skew, responseEtag, headerRollback);
             }
             if (status < 200 || status >= 300) {
                 String snippet = readErrorSnippet(bodyStream, MAX_ERROR_BODY_BYTES);
@@ -489,12 +850,12 @@ public final class ThoonClient {
             }
 
             String body = readBoundedUtf8(bodyStream, MAX_JSON_BYTES);
-            Release release = parseRelease(body);
+            Release release = parseRelease(body, headerRollback);
             Asset asset = selectAsset(release.assets(), platform, arch);
             if (responseEtag != null) {
                 updateCache.put(url, new CachedRelease(responseEtag, release));
             }
-            return new UpdateResult.Available(release, asset, skew, responseEtag);
+            return new UpdateResult.Available(release, asset, skew, responseEtag, release.distributions(), release.rollback());
         } catch (IOException ex) {
             throw new ThoonException("Failed to read update response", ex);
         }
@@ -525,7 +886,9 @@ public final class ThoonClient {
                 out.write(buf, 0, read);
             }
             verifyDigest(digest.digest(), expectedHex);
-            return out.toByteArray();
+            byte[] bytes = out.toByteArray();
+            verifyWithHook(bytes, asset);
+            return bytes;
         } catch (IOException ex) {
             throw new ThoonException("Download failed", ex);
         }
@@ -568,6 +931,9 @@ public final class ThoonClient {
                     }
                 }
                 verifyDigest(digest.digest(), expectedHex);
+            }
+            if (artifactVerifier != null) {
+                verifyWithHook(Files.readAllBytes(tmp), asset);
             }
 
             try {
@@ -673,6 +1039,24 @@ public final class ThoonClient {
             }
             if (!isBlank(startOptions.rebootReason())) {
                 payload.put("rebootReason", startOptions.rebootReason());
+            }
+            if (!isBlank(startOptions.installSource())) {
+                payload.put("installSource", startOptions.installSource());
+            }
+            if (!isBlank(startOptions.packagingFormat())) {
+                payload.put("packagingFormat", startOptions.packagingFormat());
+            }
+            if (startOptions.bypassedPm() != null) {
+                payload.put("bypassedPm", startOptions.bypassedPm());
+            }
+            if (!isBlank(startOptions.libc())) {
+                payload.put("libc", startOptions.libc());
+            }
+            if (startOptions.emulatedArch() != null) {
+                payload.put("emulatedArch", startOptions.emulatedArch());
+            }
+            if (startOptions.updateDurationMs() != null) {
+                payload.put("updateDurationMs", startOptions.updateDurationMs());
             }
         }
         postReportAndHandle("boot-ok", Json.stringifyObject(payload));
@@ -878,6 +1262,28 @@ public final class ThoonClient {
             String ifNoneMatch,
             Duration timeout
     ) {
+        return sendFollowingRedirects(
+                initialUri,
+                initialMethod,
+                jsonBody,
+                includeLicense,
+                includeDeviceId,
+                ifNoneMatch,
+                timeout,
+                this.licenseKey
+        );
+    }
+
+    private HttpResponse<InputStream> sendFollowingRedirects(
+            URI initialUri,
+            String initialMethod,
+            String jsonBody,
+            boolean includeLicense,
+            boolean includeDeviceId,
+            String ifNoneMatch,
+            Duration timeout,
+            String overrideLicenseKey
+    ) {
         URI currentUri = initialUri;
         String method = initialMethod;
         String body = jsonBody;
@@ -903,8 +1309,10 @@ public final class ThoonClient {
                 if (includeDeviceId && !isBlank(options.deviceId())) {
                     req.header("X-Device-Id", options.deviceId());
                 }
-                if (includeLicense && !isBlank(options.licenseKey())) {
-                    req.header("X-License-Key", options.licenseKey());
+                if (includeLicense && !isBlank(overrideLicenseKey)) {
+                    req.header("X-License-Key", overrideLicenseKey);
+                } else if (!includeLicense && overrideLicenseKey != null && overrideLicenseKey != this.licenseKey && !isBlank(overrideLicenseKey)) {
+                    req.header("X-License-Key", overrideLicenseKey);
                 }
             }
             if (!isBlank(ifNoneMatch) && "GET".equals(method)) {
@@ -1001,7 +1409,7 @@ public final class ThoonClient {
         }
     }
 
-    private Release parseRelease(String body) {
+    private Release parseRelease(String body, RollbackDirective headerRollback) {
         Map<String, Object> obj = Json.asObject(Json.parse(body));
         if (obj == null) {
             throw new ThoonException("Invalid release JSON payload: expected object");
@@ -1035,17 +1443,85 @@ public final class ThoonClient {
                 ));
             }
         }
+        List<DistributionStatus> distributions = new ArrayList<>();
+        List<Object> rawDists = Json.asArray(obj.get("distributions"));
+        if (rawDists != null) {
+            for (Object item : rawDists) {
+                Map<String, Object> map = Json.asObject(item);
+                if (map == null) {
+                    continue;
+                }
+                String eco = Json.str(map, "ecosystem");
+                String pkgId = Json.str(map, "packageId");
+                if (isBlank(eco) || isBlank(pkgId)) {
+                    continue;
+                }
+                distributions.add(new DistributionStatus(
+                        eco,
+                        pkgId,
+                        Json.str(map, "version"),
+                        defaultString(Json.str(map, "status"), "unchecked"),
+                        Json.longVal(map, "checkedAtMs")
+                ));
+            }
+        }
+        RollbackDirective rollback = parseRollbackDirective(obj.get("rollback"));
+        if (rollback == null) {
+            rollback = headerRollback;
+        }
         return new Release(
                 version,
                 Json.str(obj, "releaseId"),
                 Json.str(obj, "notes"),
                 Json.str(obj, "publishedAt"),
                 Json.bool(obj, "critical"),
-                List.copyOf(assets)
+                List.copyOf(assets),
+                List.copyOf(distributions),
+                rollback
         );
     }
 
-    private UpdateResult.ManualUpdateRequired parseManualUpdate(String body, SkewInfo skew, String etag) {
+    private static RollbackDirective parseRollbackDirective(Object raw) {
+        Map<String, Object> map = Json.asObject(raw);
+        if (map == null) {
+            return null;
+        }
+        if (!Boolean.TRUE.equals(Json.bool(map, "recommended"))) {
+            return null;
+        }
+        String fromVersion = Json.str(map, "fromVersion");
+        String toVersion = Json.str(map, "toVersion");
+        if (isBlank(fromVersion) || isBlank(toVersion)) {
+            return null;
+        }
+        String rawReason = Json.str(map, "reason");
+        String reason = "yanked".equals(rawReason) ? "yanked" : "halted".equals(rawReason) ? "halted" : null;
+        if (reason == null) {
+            return null;
+        }
+        return new RollbackDirective(
+                true,
+                fromVersion,
+                toVersion,
+                reason,
+                Boolean.TRUE.equals(Json.bool(map, "critical"))
+        );
+    }
+
+    private RollbackDirective readRollbackHeader(HttpResponse<?> res) {
+        String toVersion = firstTokenHeader(res, "X-Thoon-Rollback-To");
+        if (isBlank(toVersion)) {
+            return null;
+        }
+        return new RollbackDirective(true, currentVersion, toVersion, "halted", false);
+    }
+
+    private UpdateResult.ManualUpdateRequired parseManualUpdate(
+            String body,
+            SkewInfo skew,
+            String etag,
+            RollbackDirective headerRollback
+    ) {
         String minVersion = null;
         String latestVersion = null;
         String notes = null;
@@ -1067,7 +1543,7 @@ public final class ThoonClient {
                 // Leave structured fields null when 426 body is malformed.
             }
         }
-        return new UpdateResult.ManualUpdateRequired(minVersion, latestVersion, notes, skew, etag);
+        return new UpdateResult.ManualUpdateRequired(minVersion, latestVersion, notes, skew, etag, headerRollback);
     }
 
     private ChangelogPage parseChangelog(String body, String etag) {
@@ -1148,6 +1624,15 @@ public final class ThoonClient {
             throw new ThoonException("Asset SHA-256 digest must be 64 hexadecimal characters");
         }
         return expected.toLowerCase(Locale.ROOT);
+    }
+
+    private void verifyWithHook(byte[] bytes, Asset asset) {
+        if (artifactVerifier == null) {
+            return;
+        }
+        if (!artifactVerifier.verify(bytes, asset)) {
+            throw new ThoonException("Artifact verification rejected asset " + defaultString(asset.id(), asset.fileName()));
+        }
     }
 
     private static void verifyDigest(byte[] actualHash, String expectedHex) {
@@ -1262,12 +1747,32 @@ public final class ThoonClient {
         return -1;
     }
 
+    private String projectFeedRoot() {
+        if (feedBaseUrl != null) {
+            return feedBaseUrl;
+        }
+        return baseUrl + "/u/" + encodePath(org) + "/" + encodePath(project);
+    }
+
     private String feedBase(String overrideChannel) {
         String ch = encodePath(isBlank(overrideChannel) ? channel : overrideChannel.trim());
-        if (feedBaseUrl != null) {
-            return feedBaseUrl + "/ch/" + ch;
+        return projectFeedRoot() + "/ch/" + ch;
+    }
+
+    private static String nonEmptyEnv(Map<String, String> env, String name) {
+        if (env == null) {
+            return null;
         }
-        return baseUrl + "/u/" + encodePath(org) + "/" + encodePath(project) + "/ch/" + ch;
+        String raw = env.get(name);
+        return (raw == null || raw.isBlank()) ? null : raw.trim();
+    }
+
+    private static boolean isTruthyFlag(String raw) {
+        if (raw == null || raw.isBlank()) {
+            return false;
+        }
+        String v = raw.trim().toLowerCase(Locale.ROOT);
+        return v.equals("1") || v.equals("true") || v.equals("yes") || v.equals("on");
     }
 
     private static String detectPlatform() {
